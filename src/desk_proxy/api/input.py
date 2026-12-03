@@ -7,6 +7,7 @@ Typing: wtype (Unicode / Wayland) → xdotool type → ydotool type.
 
 from __future__ import annotations
 
+import logging
 import shutil
 import time
 from typing import Any, Literal
@@ -476,8 +477,13 @@ def type_text(text: str, delay_ms: int = 12) -> dict[str, Any]:
     preview = text[:40] + ("..." if len(text) > 40 else "")
 
     if shutil.which("wtype"):
-        run_cmd(["wtype", "-d", str(delay_ms), "--", text], check=True)
-        return {"typed": preview, "backend": "wtype", "delay_ms": delay_ms}
+        try:
+            run_cmd(["wtype", "-d", str(delay_ms), "--", text], check=True)
+            return {"typed": preview, "backend": "wtype", "delay_ms": delay_ms}
+        except DeskAPIError:
+            logging.getLogger(__name__).debug(
+                "wtype unavailable; trying typing fallback"
+            )
 
     backend = resolve_input_backend()
     if backend == "xdotool" or shutil.which("xdotool"):

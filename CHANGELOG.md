@@ -1,5 +1,21 @@
 # CHANGELOG — desk-proxy
 
+## [Unreleased] - 2026-10-27
+
+### Fixed
+
+- Replace process-randomized AT-SPI window hashes with deterministic opaque numeric ids derived from D-Bus owner and accessible object path. Ids survive title/geometry changes for the live object, occupy a namespace outside X11 and fit JSON's exact integer range. They are not persistent across app/session restarts.
+- Resolve title/app substrings uniquely or fail closed; add exact `match` filters (AND) to window references, including geometry for identically titled windows. Empty/unknown filters and mixed selector modes fail validation.
+- Route AT-SPI focus to native `grab_focus`, with identity/title/geometry revalidation immediately before dispatch. Never pass AT-SPI ids to xdotool or wmctrl. X11-only operations reject AT-SPI records.
+- Preserve all HITL gates. Native frame activation is not guaranteed: on the tested GNOME session both Edge and the Nautilus Open file dialog refuse AT-SPI focus. Report an error and require manual focus, without clicks, default actions or permission workarounds. `focus_accepted` reports only the native API return value, not independent keyboard-focus verification.
+- Add offline regressions for separate-process id stability, exact owned-window selection, ambiguity refusal, changed/stale targets, native refusal and X11 compatibility. Editable install confirmed at the canonical repository; no reinstall required.
+
+### Native focus verification follow-up
+
+- Expose freshly queried AT-SPI `active`, `focused` and `focusable` flags in window-list/get. Unavailable state returns null, not false; frame FOCUSED is distinct from descendant focus and toolkit ACTIVE is not an independent compositor oracle.
+- Tighten AT-SPI focus success: the API must accept focus and the exact target must report native ACTIVE or FOCUSED within a bounded one-second postcondition check. Accepted-but-unverified focus is an error; no hidden fallback.
+- Owned-dialog investigation: the nonfocusable Nautilus Open file frame and an exact focusable scroll-pane child both reject Component.grab_focus. GNOME Shell FocusApp and Introspect.GetWindows return AccessDenied. No permissions/settings changed. GTK reports zero screen origins for the dialog and child controls, so an unverified titlebar click would not safely identify this window; none was attempted.
+
 ## [0.1.2] — 2026-09-10
 
 ### Fixed

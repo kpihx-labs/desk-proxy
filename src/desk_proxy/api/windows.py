@@ -142,6 +142,9 @@ def _list_windows_atspi() -> list[dict[str, Any]]:
             "width": int(win.get("width") or 0),
             "height": int(win.get("height") or 0),
             "backend": "atspi",
+            "active": win.get("active"),
+            "focused": win.get("focused"),
+            "focusable": win.get("focusable"),
         }
         if _is_stub_window(rec):
             continue
@@ -243,12 +246,13 @@ def list_windows() -> list[dict[str, Any]]:
     return _list_windows_x11()
 
 
-def get_window(name_or_id: str | int) -> dict[str, Any] | None:
-    """Resolve a window by numeric id or partial name / app / class.
+def get_window(name_or_id: str | int | dict[str, Any]) -> dict[str, Any] | None:
+    """Resolve one unique window by catalog id, title/app substring or exact fields.
 
     Prefers the unified ``list_windows()`` catalog (AT-SPI on Wayland) so
-    name lookups work for native Wayland frames. Falls back to xdotool
-    search for X11 ids when needed.
+    name lookups work for native Wayland frames. Only raw 32-bit XIDs may
+    fall back to xdotool. Synthetic AT-SPI ids never enter the X11 backend.
+    Duplicate matches are errors, not a reason to pick the first window.
 
     Args:
         name_or_id (str | int): Window id, or substring matched against title
@@ -265,11 +269,30 @@ def get_window(name_or_id: str | int) -> dict[str, Any] | None:
         True
     """
     catalog = list_windows()
-    if isinstance(name_or_id, int) or str(name_or_id).isdigit():
+    if isinstance(name_or_id, dict):
+        if not name_or_id or set(name_or_id) - {
+            "id",
+            "name",
+            "app",
+            "backend",
+            "x",
+            "y",
+            "width",
+            "height",
+        }:
+            raise DeskProxyError("Invalid exact window selector")
+        matches = [
+            w for w in catalog if all(w.get(k) == v for k, v in name_or_id.items())
+        ]
+    elif isinstance(name_or_id, int) or str(name_or_id).isdigit():
         target = int(name_or_id)
-        for win in catalog:
-            if int(win["id"]) == target:
-                return win
+        matches = [w for w in catalog if int(w["id"]) == target]
+        if len(matches) > 1:
+            raise DeskProxyError("Ambiguous window id")
+        if matches:
+            return matches[0]
+        if not 0 < target <= 0xFFFFFFFF:
+            return None
         # X11 fallback for raw xdotool ids not in AT-SPI catalog
         wid = str(target)
         name_r = run_cmd(["xdotool", "getwindowname", wid])
@@ -288,36 +311,25 @@ def get_window(name_or_id: str | int) -> dict[str, Any] | None:
         rec["role"] = ""
         return rec
 
-    needle = str(name_or_id).lower()
-    for win in catalog:
-        hay = f"{win.get('name', '')} {win.get('app', '')}".lower()
-        if needle in hay:
-            return win
-
-    # X11 search fallback
-    for flag in ("--name", "--class"):
-        r = run_cmd(["xdotool", "search", flag, str(name_or_id)])
-        if r.returncode == 0 and (r.stdout or "").strip():
-            wid = r.stdout.strip().splitlines()[-1]
-            name_r = run_cmd(["xdotool", "getwindowname", wid])
-            if name_r.returncode != 0:
-                continue
-            geom_r = run_cmd(["xdotool", "getwindowgeometry", "--shell", wid])
-            if geom_r.returncode != 0:
-                continue
-            rec = _window_dict(
-                wid,
-                (name_r.stdout or "").strip(),
-                _parse_geometry_shell(geom_r.stdout or ""),
-            )
-            rec["backend"] = "xdotool"
-            rec["app"] = ""
-            rec["role"] = ""
-            return rec
-    return None
+    else:
+        needle = str(name_or_id).strip().lower()
+        if not needle:
+            raise DeskProxyError("Empty window selector")
+        matches = [
+            w
+            for w in catalog
+            if needle in f"{w.get('name', '')} {w.get('app', '')}".lower()
+        ]
+    if len(matches) > 1:
+        raise DeskProxyError(
+            "Ambiguous window selector; use id or exact match with geometry"
+        )
+    return matches[0] if matches else None
 
 
-def _require_window(name_or_id: str | int) -> dict[str, Any]:
+def _require_window(
+    name_or_id: str | int | dict[str, Any], *, allow_atspi: bool = False
+) -> dict[str, Any]:
     """Resolve a window or raise.
 
     Args:
@@ -340,11 +352,15 @@ def _require_window(name_or_id: str | int) -> dict[str, Any]:
     win = get_window(name_or_id)
     if win is None:
         raise DeskProxyError(f"Window not found: {name_or_id}")
+    if win.get("backend") == "atspi" and not allow_atspi:
+        raise DeskProxyError(
+            "This operation requires an X11 window; AT-SPI ids are not XIDs"
+        )
     return win
 
 
-def focus_window(name_or_id: str | int) -> dict[str, Any]:
-    """Activate a window (``xdotool windowactivate --sync``).
+def focus_window(name_or_id: str | int | dict[str, Any]) -> dict[str, Any]:
+    """Request native AT-SPI focus or activate a genuine X11 window.
 
     Args:
         name_or_id (str | int): Window id or name/class substring.
@@ -364,7 +380,35 @@ def focus_window(name_or_id: str | int) -> dict[str, Any]:
         >>> focus_window(list_windows()[0]["id"])["id"] > 0  # doctest: +SKIP
         True
     """
-    win = _require_window(name_or_id)
+    win = _require_window(name_or_id, allow_atspi=True)
+    if win.get("backend") == "atspi":
+        guard = {k: win[k] for k in ("name", "app", "x", "y", "width", "height")}
+        r = run_cmd(
+            [
+                "/usr/bin/python3",
+                "-c",
+                ATSPI_LIST_WINDOWS_SCRIPT,
+                json.dumps({"id": win["id"], "guard": guard}),
+            ],
+            timeout=20,
+            check=True,
+        )
+        try:
+            result = json.loads(r.stdout or "")
+        except json.JSONDecodeError as exc:
+            raise DeskProxyError("Invalid AT-SPI focus response") from exc
+        if not result.get("ok") or result.get("focus_verified") is not True:
+            raise DeskProxyError(
+                f"AT-SPI could not focus target: {result.get('error') or 'focus failed'}. "
+                "Manually focus the exact owned window if native frame activation is "
+                "unsupported. No click or X11 fallback performed."
+            )
+        return {
+            **win,
+            **{k: result.get(k) for k in ("active", "focused", "focusable")},
+            "focus_accepted": True,
+            "focus_verified": True,
+        }
     run_cmd(
         ["xdotool", "windowactivate", "--sync", str(win["id"])],
         check=True,
@@ -372,7 +416,7 @@ def focus_window(name_or_id: str | int) -> dict[str, Any]:
     return win
 
 
-def close_window(name_or_id: str | int) -> dict[str, Any]:
+def close_window(name_or_id: str | int | dict[str, Any]) -> dict[str, Any]:
     """Close a window via ``wmctrl -ic`` when available, else xdotool.
 
     Args:
@@ -404,7 +448,9 @@ def close_window(name_or_id: str | int) -> dict[str, Any]:
     return win
 
 
-def move_window(name_or_id: str | int, x: int, y: int) -> dict[str, Any]:
+def move_window(
+    name_or_id: str | int | dict[str, Any], x: int, y: int
+) -> dict[str, Any]:
     """Move a window to absolute screen coordinates.
 
     Args:
@@ -435,7 +481,9 @@ def move_window(name_or_id: str | int, x: int, y: int) -> dict[str, Any]:
     return get_window(win["id"]) or {**win, "x": int(x), "y": int(y)}
 
 
-def resize_window(name_or_id: str | int, w: int, h: int) -> dict[str, Any]:
+def resize_window(
+    name_or_id: str | int | dict[str, Any], w: int, h: int
+) -> dict[str, Any]:
     """Resize a window to ``w``×``h`` pixels.
 
     Args:
@@ -466,7 +514,7 @@ def resize_window(name_or_id: str | int, w: int, h: int) -> dict[str, Any]:
     return get_window(win["id"]) or {**win, "width": int(w), "height": int(h)}
 
 
-def minimize_window(name_or_id: str | int) -> dict[str, Any]:
+def minimize_window(name_or_id: str | int | dict[str, Any]) -> dict[str, Any]:
     """Minimize (iconify) a window.
 
     Args:

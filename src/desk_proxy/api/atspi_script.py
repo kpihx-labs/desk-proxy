@@ -11,6 +11,8 @@ from __future__ import annotations
 ATSPI_LIST_WINDOWS_SCRIPT = r"""
 import json
 import sys
+import hashlib
+import time
 
 try:
     import gi
@@ -24,6 +26,20 @@ Atspi.init()
 desktop = Atspi.get_desktop(0)
 windows = []
 apps = []
+targets = []
+request = json.loads(sys.argv[1]) if len(sys.argv) > 1 else None
+
+def state_flags(obj):
+    try:
+        obj.clear_cache()
+        states = obj.get_state_set()
+        return {
+            "active": bool(states.contains(Atspi.StateType.ACTIVE)),
+            "focused": bool(states.contains(Atspi.StateType.FOCUSED)),
+            "focusable": bool(states.contains(Atspi.StateType.FOCUSABLE)),
+        }
+    except Exception:
+        return {"active": None, "focused": None, "focusable": None}
 
 for i in range(desktop.get_child_count()):
     app = desktop.get_child_at_index(i)
@@ -62,9 +78,10 @@ for i in range(desktop.get_child_count()):
                 continue
         if extents is None:
             extents = {"x": 0, "y": 0, "width": 0, "height": 0}
-        # Stable synthetic id: hash of app+name+geometry (AT-SPI has no X wid)
-        key = f"{app_name}|{name}|{extents['x']}|{extents['y']}|{extents['width']}|{extents['height']}"
-        wid = abs(hash(key)) % (10**12)
+        # D-Bus owner + accessible path identify the object, not its mutable title
+        # or geometry. Reserve a namespace outside the 32-bit XID range.
+        key = f"{child.app.bus_name}|{child.path}"
+        wid = (1 << 48) + int.from_bytes(hashlib.sha256(key.encode()).digest()[:6], "big")
         windows.append(
             {
                 "id": wid,
@@ -76,10 +93,38 @@ for i in range(desktop.get_child_count()):
                 "width": extents["width"],
                 "height": extents["height"],
                 "backend": "atspi",
+                **state_flags(child),
             }
         )
+        if request and wid == request["id"]:
+            targets.append((child, windows[-1]))
 
-print(json.dumps({"ok": True, "windows": windows, "apps": apps}))
+if request:
+    if len(targets) != 1:
+        print(json.dumps({"ok": False, "error": "AT-SPI target missing or ambiguous"}))
+    elif any(targets[0][1].get(k) != v for k, v in request["guard"].items()):
+        print(json.dumps({"ok": False, "error": "AT-SPI target changed before focus"}))
+    else:
+        try:
+            focused = bool(targets[0][0].get_component_iface().grab_focus())
+            flags = state_flags(targets[0][0])
+            deadline = time.monotonic() + 1.0
+            while focused and not (flags["active"] is True or flags["focused"] is True) and time.monotonic() < deadline:
+                time.sleep(0.05)
+                flags = state_flags(targets[0][0])
+            verified = focused and (flags["active"] is True or flags["focused"] is True)
+            print(json.dumps({
+                "ok": verified, "focus_accepted": focused,
+                "focus_verified": verified, **flags,
+                "error": "" if verified else (
+                    "AT-SPI focus accepted but target active/focused state unverified"
+                    if focused else "AT-SPI focus refused"
+                ),
+            }))
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}))
+else:
+    print(json.dumps({"ok": True, "windows": windows, "apps": apps}))
 """
 
 GNOME_SCREEN_SIZE_SCRIPT = r"""

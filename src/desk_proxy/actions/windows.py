@@ -12,16 +12,44 @@ from desk_proxy.exceptions import DeskProxyError
 from .base import action_def, require_approval
 
 
+class WindowMatch(BaseModel):
+    """Exact catalog fields, combined with AND; never select the first match."""
+
+    model_config = {"extra": "forbid"}
+    id: int | None = None
+    name: str | None = None
+    app: str | None = None
+    backend: str | None = None
+    x: int | None = None
+    y: int | None = None
+    width: int | None = Field(None, ge=1)
+    height: int | None = Field(None, ge=1)
+
+
 class WindowRefPayload(BaseModel):
     """Select a window by numeric id or partial name/class."""
 
+    model_config = {"extra": "forbid"}
+
     name: str | None = Field(None, description="Partial window title or WM_CLASS")
-    id: int | None = Field(None, description="X window id")
+    id: int | None = Field(None, description="Opaque catalog id (not always an XID)")
+    match: WindowMatch | None = Field(
+        None, description="Exact catalog field filters (AND)"
+    )
 
     @model_validator(mode="after")
     def _require_one(self) -> WindowRefPayload:
-        if self.id is None and not (self.name and str(self.name).strip()):
-            raise ValueError("Provide name or id")
+        selectors = sum(
+            (
+                self.id is not None,
+                bool(self.name and self.name.strip()),
+                self.match is not None,
+            )
+        )
+        if selectors != 1:
+            raise ValueError("Provide exactly one of name, id, or match")
+        if self.match is not None and not self.match.model_dump(exclude_none=True):
+            raise ValueError("match must contain at least one exact field")
         return self
 
 
@@ -39,7 +67,7 @@ class WindowResizePayload(WindowRefPayload):
     height: int = Field(..., description="New height in pixels", ge=1)
 
 
-def _ref(p: WindowRefPayload) -> str | int:
+def _ref(p: WindowRefPayload) -> str | int | dict[str, Any]:
     """Resolve name/id payload to the API selector.
 
     Args:
@@ -56,6 +84,8 @@ def _ref(p: WindowRefPayload) -> str | int:
     """
     if p.id is not None:
         return p.id
+    if p.match is not None:
+        return p.match.model_dump(exclude_none=True)
     if p.name and str(p.name).strip():
         return str(p.name).strip()
     raise DeskProxyError("Provide name or id")
@@ -88,7 +118,9 @@ def window_get(p: WindowRefPayload) -> dict[str, Any]:
 
     Parameters:
         - name (str|null): Partial title / WM_CLASS substring.
-        - id (int|null): Absolute X window id.
+        - id (int|null): Opaque id from window-list, stable for the live accessible object.
+        - match (object|null): Exact catalog fields combined with AND (name, app, backend, id, x, y, width, height). Ambiguity is an error.
+        - AT-SPI state: active, focused and focusable are freshly queried native flags (bool, or null if unavailable). Frame focused=false does not exclude a focused child. Some toolkits omit ACTIVE; false is not a compositor-level inactivity guarantee. X11 records do not expose these native flags.
 
     Examples:
         - By name:
@@ -108,16 +140,20 @@ def window_get(p: WindowRefPayload) -> dict[str, Any]:
 
 
 def window_focus(p: WindowRefPayload) -> dict[str, Any]:
-    """Activate (raise + focus) a window.
+    """Request focus on one unique window (native AT-SPI or X11 activation).
 
     Parameters:
         - name (str|null): Partial title / WM_CLASS substring.
-        - id (int|null): Absolute X window id.
+        - id (int|null): Opaque catalog id; AT-SPI uses native grab_focus, not xdotool.
+        - match (object|null): Exact catalog fields combined with AND; zero or multiple matches fail without focusing. Use exactly one of name, id, match.
+        - Safety: name substrings must resolve uniquely. AT-SPI identity, title and geometry are rechecked immediately before focus. No click or X11 fallback on failure.
+        - Verification: AT-SPI success requires grab_focus=true AND a fresh target ACTIVE or FOCUSED flag within one second. Returns focus_accepted=true and focus_verified=true. Unknown/missing native state fails closed; frame FOCUSED is not descendant focus. This is native accessibility verification, not an independent compositor check.
+        - Limitation: native frame focus may be unsupported. Never type after an error. No implicit child activation, titlebar click, Shell permission workaround or X11 fallback.
 
     Examples:
-        - Focus by name:
-            `desk-proxy do window-focus '{"name":"Terminal"}'`
-            → {"id": 12345678, "name": "Terminal", "x": 10, "y": 40, "width": 900, "height": 600}
+        - Focus one exact sized window among duplicate titles:
+            `desk-proxy do window-focus '{"match":{"name":"Example - Microsoft Edge","app":"Microsoft Edge","width":788,"height":930}}'`
+            → {"id": 12345678, "name": "Example - Microsoft Edge", "width": 788, "height": 930, "active": true, "focus_accepted": true, "focus_verified": true}
 
         - Focus by id:
             `desk-proxy do window-focus '{"id":12345678}'`
@@ -135,7 +171,8 @@ def window_activate(p: WindowRefPayload) -> dict[str, Any]:
 
     Parameters:
         - name (str|null): Partial title / WM_CLASS substring.
-        - id (int|null): Absolute X window id.
+        - id (int|null): Opaque catalog id, not necessarily an XID.
+        - match (object|null): Exact catalog fields as in window-focus. Ambiguous targets fail.
 
     Examples:
         - Activate by name:
